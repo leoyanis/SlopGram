@@ -1,6 +1,8 @@
 #import "SGGate.h"
 #import "SGEngine.h"
 #import "SGOverlayView.h"
+#import "SGSound.h"
+#import "SGLog.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -88,6 +90,7 @@ static void SGTrack(NSHashTable *table, id object) {
 static BOOL SGMediaBlocked = NO;   // a SlopGram screen is up: video paused and muted
 static BOOL SGSoundBlocked = NO;   // nothing is unlocked for what's on screen: muted
 static BOOL SGOwesResume = NO;     // players were paused for a screen and haven't been restarted
+static BOOL SGUntouchedOnTop = NO; // a story, chat or the camera is what you're looking at
 static BOOL SGPausingInternally = NO;
 static BOOL SGSettingScroll = NO;
 static BOOL SGTicking = NO;
@@ -408,42 +411,52 @@ static BOOL SGUnlocked(void) {
     return engine.state == SGGameStateFree && ([engine coldStartServedFor:SGColdReels] || [engine coldStartServedFor:SGColdFeed]);
 }
 
-// Videos away from Reels and the feed (a profile's posts, Explore, search, the audio page) stay
-// silent until something is unlocked. Stories, messages, calls and the camera are never touched,
-// and anything that looks like one of them wins.
-static BOOL SGBrowsingScreenUp(void) {
-    UIWindow *window = SGKeyWindow();
-    if (!window) return NO;
+typedef NS_ENUM(NSInteger, SGScreen) {
+    SGScreenOther,
+    SGScreenGated,      // Reels or the feed, under SlopGram's rules
+    SGScreenUntouched,  // a story, a chat, the camera, a call: never paused or silenced
+    SGScreenBrowsing    // a profile's posts, Explore, search...: silent until something is unlocked
+};
 
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    UIView *hit = [window hitTest:CGPointMake(CGRectGetMidX(window.bounds), CGRectGetMidY(window.bounds)) withEvent:nil];
-    for (UIResponder *responder = hit; responder; responder = responder.nextResponder) {
-        if (![responder isKindOfClass:[UIViewController class]]) continue;
-        // Containers say nothing about what's showing
-        if ([responder isKindOfClass:[UITabBarController class]] || responder == window.rootViewController) break;
-        [names addObject:NSStringFromClass([responder class])];
-    }
-    UIViewController *top = window.rootViewController;
-    while (top.presentedViewController) top = top.presentedViewController;
-    if (top && top != window.rootViewController) [names addObject:NSStringFromClass([top class])];
+static NSString *const SGScreenNames[] = { @"other", @"gated", @"untouched", @"browsing" };
+
+// What you're actually looking at: walk up from whatever is under the middle of the screen. The
+// first screen with a name decides, and reaching Reels or the feed first means it's theirs. A
+// story can sit inside the same container as the feed, so this beats "is the feed on screen".
+static SGScreen SGScreenOnTop(NSString **nameOut) {
+    UIWindow *window = SGKeyWindow();
+    if (!window) return SGScreenOther;
 
     static NSArray *untouched, *browsing;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         untouched = @[@"Story", @"Stories", @"Direct", @"Inbox", @"Thread", @"Camera", @"Creation", @"Composer", @"Capture",
-                      @"Editor", @"Edit", @"Gallery", @"Picker", @"Upload", @"Share", @"Live", @"Call", @"RTC", @"Note"];
+                      @"Editor", @"Gallery", @"Picker", @"Upload", @"Live", @"RTC", @"Call"];
         browsing = @[@"ContextualFeed", @"Feed", @"Explore", @"Profile", @"Search", @"Discovery", @"AudioPage", @"Sundial", @"Clips", @"Grid"];
     });
-    BOOL found = NO;
-    for (NSString *name in names) {
+    NSArray *gated = [SGWatchers().allObjects valueForKey:@"scrollView"];
+
+    UIView *hit = [window hitTest:CGPointMake(CGRectGetMidX(window.bounds), CGRectGetMidY(window.bounds)) withEvent:nil];
+    for (UIResponder *responder = hit; responder; responder = responder.nextResponder) {
+        if ([responder isKindOfClass:[SGOverlayView class]] || [gated containsObject:responder]) return SGScreenGated;
+        if (![responder isKindOfClass:[UIViewController class]]) continue;
+        // Containers say nothing about what's showing
+        if ([responder isKindOfClass:[UITabBarController class]] || responder == window.rootViewController) break;
+
+        UIViewController *vc = (UIViewController *)responder;
+        for (UIScrollView *sv in gated) {
+            if ([sv isKindOfClass:[UIScrollView class]] && sv.window == window && vc.isViewLoaded && [sv isDescendantOfView:vc.view]) return SGScreenGated;
+        }
+        NSString *name = NSStringFromClass([vc class]);
+        if (nameOut) *nameOut = name;
         for (NSString *marker in untouched) {
-            if ([name containsString:marker]) return NO;
+            if ([name containsString:marker]) return SGScreenUntouched;
         }
         for (NSString *marker in browsing) {
-            if ([name containsString:marker]) found = YES;
+            if ([name containsString:marker]) return SGScreenBrowsing;
         }
     }
-    return found;
+    return SGScreenOther;
 }
 
 // MARK: Gate
@@ -453,6 +466,8 @@ static BOOL SGBrowsingScreenUp(void) {
 + (void)startTimerIfNeeded {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        SGLog(@"--- SlopGram started in %@ %@", NSBundle.mainBundle.bundleIdentifier,
+              [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
         NSTimer *timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *t) {
             [SGGate tickAll];
         }];
@@ -527,6 +542,7 @@ static BOOL SGBrowsingScreenUp(void) {
             [watcher.pks removeAllObjects];
             [engine registerUnit];
         }
+        SGLog(@"reels refreshed by %@: %@", NSStringFromClass([controller class]), counting ? @"charged a reel" : @"not counting");
     }
 }
 
@@ -540,6 +556,7 @@ static BOOL SGBrowsingScreenUp(void) {
     BOOL yourFinger = now - watcher.lastPan < 0.8;
     if (watcher.lastIndex != NSIntegerMin && index < watcher.lastIndex && !yourFinger) {
         watcher.lowerUntil = now + 3;
+        SGLog(@"%@ jumped back %ld -> %ld on its own", watcher.surface == SGSurfaceReels ? @"reels" : @"feed", (long)watcher.lastIndex, (long)index);
     }
     if (now < watcher.lowerUntil) watcher.maxIndex = MIN(watcher.maxIndex, index);
     watcher.lastIndex = index;
@@ -555,6 +572,7 @@ static BOOL SGBrowsingScreenUp(void) {
     if (!pk) return;
     NSString *before = watcher.pks[@(index)];
     if (before && ![before isEqualToString:pk]) {
+        SGLog(@"reels swapped at %ld (%@)", (long)index, watcher.pileFresh ? @"already paid" : @"counts");
         [watcher.pks removeAllObjects];
         if (watcher.pileFresh) watcher.pileFresh = NO;   // that refresh was already paid for
         else watcher.maxIndex = MIN(watcher.maxIndex, index - 1);
@@ -609,6 +627,9 @@ static BOOL SGBrowsingScreenUp(void) {
 + (void)tickAll {
     if (SGTicking) return;
     SGTicking = YES;
+    NSString *topName = nil;
+    SGScreen top = SGScreenOnTop(&topName);
+    SGUntouchedOnTop = top == SGScreenUntouched;
     BOOL block = NO, quiet = NO, gatedOnScreen = NO;
     BOOL coldVisible[2] = { NO, NO };
     for (SGWatcher *watcher in SGWatchers().allObjects) {
@@ -621,8 +642,10 @@ static BOOL SGBrowsingScreenUp(void) {
         if (watcher.overlay.mode == SGOverlayModeFeedColdStart) coldVisible[SGColdFeed] = YES;
     }
     SGTicking = NO;
-    if (!gatedOnScreen && !SGUnlocked() && SGBrowsingScreenUp()) quiet = YES;
+    if (!gatedOnScreen && !SGUnlocked() && top == SGScreenBrowsing) quiet = YES;
     [self setMediaBlocked:block quiet:quiet];
+    [self logTop:top name:topName gated:gatedOnScreen block:block quiet:quiet];
+    [self logAudio];
     // Restart what a screen paused only once you're looking at Reels or the feed and it's open,
     // never because you went off to a story or a chat with the reels still paused behind
     if (!block) [self resumeAll:gatedOnScreen && !quiet];
@@ -639,6 +662,49 @@ static BOOL SGBrowsingScreenUp(void) {
             [engine coldStartAbandonedFor:cold];
         }
     }
+}
+
+// Diagnostics: one line whenever what SlopGram decides changes
++ (void)logTop:(SGScreen)top name:(NSString *)name gated:(BOOL)gated block:(BOOL)block quiet:(BOOL)quiet {
+    static NSString *last;
+    SGEngine *e = [SGEngine shared];
+    NSMutableArray *modes = [NSMutableArray array];
+    for (SGWatcher *watcher in SGWatchers().allObjects) {
+        if (!watcher.onScreen) continue;
+        [modes addObject:[NSString stringWithFormat:@"%@:%ld/%@", watcher.surface == SGSurfaceReels ? @"reels" : @"feed",
+                          (long)(watcher.overlay ? watcher.overlay.mode : SGOverlayModeNone),
+                          watcher.surface == SGSurfaceReels ? @[@"pending", @"other", @"saved", @"own", @"chat"][watcher.lastKind] : @"-"]];
+    }
+    NSString *line = [NSString stringWithFormat:@"top=%@(%@) gated=%d [%@] block=%d quiet=%d state=%ld cold=%d/%d",
+                      SGScreenNames[top], name ?: @"-", gated, [modes componentsJoinedByString:@" "], block, quiet,
+                      (long)e.state, [e coldStartServedFor:SGColdReels], [e coldStartServedFor:SGColdFeed]];
+    if ([line isEqualToString:last]) return;
+    last = line;
+    SGLog(@"%@", line);
+}
+
+// Diagnostics: what's making sound, at most every two seconds and only when it changes
++ (void)logAudio {
+    static CFTimeInterval lastAt;
+    static NSString *last;
+    if (CACurrentMediaTime() - lastAt < 2) return;
+    NSInteger players = 0, playing = 0, audiblePlayers = 0, renderers = 0, audibleRenderers = 0;
+    for (AVPlayer *player in SGAll(SGPlayers())) {
+        players++;
+        if (player.rate > 0) playing++;
+        if (player.rate > 0 && !player.muted) audiblePlayers++;
+    }
+    for (AVSampleBufferAudioRenderer *renderer in SGAll(SGRenderers())) {
+        renderers++;
+        if (!renderer.muted) audibleRenderers++;
+    }
+    NSString *line = [NSString stringWithFormat:@"audio: players=%ld playing=%ld audible=%ld renderers=%ld audible=%ld queues=%ld audible=%ld",
+                      (long)players, (long)playing, (long)audiblePlayers, (long)renderers, (long)audibleRenderers,
+                      (long)SGSoundQueueCount(), (long)SGSoundAudibleQueueCount()];
+    if ([line isEqualToString:last]) return;
+    last = line;
+    lastAt = CACurrentMediaTime();
+    SGLog(@"%@", line);
 }
 
 + (void)setBlocking:(BOOL)blocking watcher:(SGWatcher *)watcher {
@@ -679,7 +745,7 @@ static BOOL SGBrowsingScreenUp(void) {
         return;
     }
 
-    BOOL onScreen = SGIsOnScreen(sv);
+    BOOL onScreen = !SGUntouchedOnTop && SGIsOnScreen(sv);
     watcher.onScreen = onScreen;
     NSInteger index = SGPageIndex(sv, watcher.surface);
     [self noteJumps:watcher index:index];
@@ -841,6 +907,8 @@ static BOOL SGMutingInternally = NO;
 + (void)setMediaBlocked:(BOOL)blocked quiet:(BOOL)quiet {
     SGMediaBlocked = blocked;
     SGSoundBlocked = quiet || blocked;
+    // Instagram's own player
+    SGSoundSetQuiet(SGSoundBlocked);
 
     // Every pass, so players that started (or were muted) since get caught too
     if (blocked) {
@@ -920,8 +988,10 @@ static BOOL SGMutingInternally = NO;
     for (AVSampleBufferAudioRenderer *renderer in SGAll(SGRenderers())) {
         if (!renderer.muted) audible++;
     }
+    audible += SGSoundAudibleQueueCount();
     [out addObject:@{ @"mediaBlocked": @(SGMediaBlocked), @"soundBlocked": @(SGSoundBlocked), @"playerRates": rates, @"audible": @(audible),
-                      @"renderers": @(SGAll(SGRenderers()).count) }];
+                      @"renderers": @(SGAll(SGRenderers()).count), @"queues": @(SGSoundQueueCount()),
+                      @"audibleQueues": @(SGSoundAudibleQueueCount()) }];
     return out;
 }
 

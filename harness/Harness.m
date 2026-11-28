@@ -10,6 +10,8 @@
 #import "SGEngine.h"
 #import "SGGate.h"
 #import "SGOverlayView.h"
+#import "SGSound.h"
+#import <AudioToolbox/AudioToolbox.h>
 
 // Stands in for Instagram's "update on TestFlight" screen
 @interface SLTestFlightUpdateNudgeViewController : UIViewController
@@ -52,6 +54,28 @@ static NSURL *SLVideoURL(void) {
 
 static UIColor *SLHue(NSInteger i, CGFloat s, CGFloat b) {
     return [UIColor colorWithHue:fmod(i * 0.137, 1.0) saturation:s brightness:b alpha:1];
+}
+
+// Instagram's own player (FNF) plays sound through an AudioQueue; this one plays silence
+static void SLQueueRefill(void *user, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+    memset(buffer->mAudioData, 0, buffer->mAudioDataBytesCapacity);
+    buffer->mAudioDataByteSize = buffer->mAudioDataBytesCapacity;
+    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+}
+
+static AudioQueueRef SLNewPlayingQueue(void) {
+    AudioStreamBasicDescription format = { 44100, kAudioFormatLinearPCM, kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+                                           4, 1, 4, 2, 16, 0 };
+    AudioQueueRef queue = NULL;
+    if (AudioQueueNewOutput(&format, SLQueueRefill, NULL, NULL, NULL, 0, &queue) != noErr) return NULL;
+    for (int i = 0; i < 2; i++) {
+        AudioQueueBufferRef buffer;
+        AudioQueueAllocateBuffer(queue, 8820, &buffer);
+        SLQueueRefill(NULL, queue, buffer);
+    }
+    AudioQueueSetParameter(queue, kAudioQueueParam_Volume, 1.0);
+    AudioQueueStart(queue, NULL);
+    return queue;
 }
 
 // MARK: Stand-ins for Instagram's models (just the fields SlopGram reads)
@@ -120,6 +144,7 @@ static NSArray<SLMedia *> *SLMediaList(NSString *owner, NSInteger count, NSNumbe
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) AVPlayerLayer *playerLayer;
 @property (nonatomic, strong) AVSampleBufferAudioRenderer *audio;
+@property (nonatomic) AudioQueueRef queue;
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic, copy) NSString *mediaPk;
 @end
@@ -132,6 +157,7 @@ static NSArray<SLMedia *> *SLMediaList(NSString *owner, NSInteger count, NSNumbe
         _player.muted = NO;
         _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
         _audio = [AVSampleBufferAudioRenderer new];
+        _queue = SLNewPlayingQueue();
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(loop:) name:AVPlayerItemDidPlayToEndTimeNotification object:_player.currentItem];
         _playerLayer = [AVPlayerLayer playerLayerWithPlayer:_player];
         _playerLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
@@ -351,6 +377,7 @@ static NSArray<SLMedia *> *SLMediaList(NSString *owner, NSInteger count, NSNumbe
 
 @interface SLStoryViewController : UIViewController
 @property (nonatomic, strong) AVPlayer *player;
+@property (nonatomic) AudioQueueRef queue;
 @end
 
 @implementation SLStoryViewController
@@ -375,10 +402,19 @@ static NSArray<SLMedia *> *SLMediaList(NSString *owner, NSInteger count, NSNumbe
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self.player play];
+    if (!self.queue) self.queue = SLNewPlayingQueue();
 }
 - (void)close {
     [self.player pause];
-    [self dismissViewControllerAnimated:YES completion:nil];
+    if (self.queue) AudioQueueDispose(self.queue, true);
+    self.queue = NULL;
+    if (self.parentViewController) {
+        [self willMoveToParentViewController:nil];
+        [self.view removeFromSuperview];
+        [self removeFromParentViewController];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
 }
 @end
 
@@ -512,6 +548,19 @@ static NSArray<SLMedia *> *SLMediaList(NSString *owner, NSInteger count, NSNumbe
     SLStoryViewController *story = [SLStoryViewController new];
     story.modalPresentationStyle = UIModalPresentationFullScreen;
     [self presentViewController:story animated:YES completion:nil];
+}
+// Some Instagram builds lay the story viewer over everything inside the app's own container
+// instead of presenting it
+- (SLStoryViewController *)openStoryInline {
+    UIViewController *root = self.tabBarController;
+    SLStoryViewController *story = [SLStoryViewController new];
+    [root addChildViewController:story];
+    story.view.frame = root.view.bounds;
+    [root.view addSubview:story.view];
+    [story didMoveToParentViewController:root];
+    [story beginAppearanceTransition:YES animated:NO];
+    [story endAppearanceTransition];
+    return story;
 }
 @end
 
@@ -933,6 +982,7 @@ typedef void (^SLStep)(void (^next)(void));
         [self check:![w[@"scrollEnabled"] boolValue] what:@"reels can't scroll during cold start"];
         [self check:[[self media][@"mediaBlocked"] boolValue] what:@"video paused during cold start"];
         [self check:[[self media][@"renderers"] integerValue] > 0 && [[self media][@"audible"] integerValue] == 0 what:@"sound muted during cold start"];
+        [self check:[[self media][@"queues"] integerValue] > 0 && [[self media][@"audibleQueues"] integerValue] == 0 what:@"Instagram's own player muted during cold start"];
         [self check:[w[@"hasExit"] boolValue] == NO what:@"no exit button on the Reels tab itself"];
         [self check:![self swipeReel] what:@"swipe refused during cold start"];
         [self snap:@"coldstart"];
@@ -949,6 +999,7 @@ typedef void (^SLStep)(void (^next)(void));
                 [self check:[w2[@"scrollEnabled"] boolValue] what:@"reels scroll after cold start"];
                 [self check:![[self media][@"mediaBlocked"] boolValue] what:@"video plays after cold start"];
                 [self check:[[self media][@"audible"] integerValue] > 0 what:@"sound back after cold start"];
+                [self check:[[self media][@"audibleQueues"] integerValue] > 0 what:@"Instagram's own player has sound after cold start"];
                 [self check:e.unitsSeen == 1 what:@"first reel counted once"];
                 [self snap:@"reels-free"];
                 [self playReelsToLock:^{
@@ -982,6 +1033,7 @@ typedef void (^SLStep)(void (^next)(void));
         for (UICollectionViewCell *cell in [self frontReels].pager.visibleCells) {
             ((SLReelCell *)cell).player.muted = NO;
             ((SLReelCell *)cell).audio.muted = NO;
+            AudioQueueSetParameter(((SLReelCell *)cell).queue, kAudioQueueParam_Volume, 1.0);
         }
         [self check:[[self media][@"audible"] integerValue] == 0 what:@"unmuting refused while locked"];
         [self snap:frozen ? @"frozen" : @"locked"];
@@ -1011,6 +1063,7 @@ typedef void (^SLStep)(void (^next)(void));
                 [self check:[story isKindOfClass:[SLStoryViewController class]] what:@"story opens"];
                 [self check:story.player.rate > 0 what:@"story video plays while reels/feed are locked"];
                 [self check:!story.player.muted what:@"story keeps its sound while reels/feed are locked"];
+                [self check:story.queue && SGSoundActualVolume(story.queue) > 0 what:@"story's own player keeps its sound while locked"];
                 [self check:![[self media][@"mediaBlocked"] boolValue] what:@"media not blocked over a story"];
                 BOOL hiddenReelPlaying = NO;
                 for (UICollectionViewCell *cell in ((IGSundialFeedViewController *)[self nav:1].viewControllers.firstObject).pager.visibleCells) {
@@ -1458,6 +1511,20 @@ typedef void (^SLStep)(void (^next)(void));
                     [story close];
                     [self after:1.2 do:next];
                 }];
+            }];
+        },
+        ^(void (^next)(void)) {
+            // Your own story laid over the still-cold feed inside the app's own container
+            SLStoryViewController *overFeed = [[self feed] openStoryInline];
+            [self after:1.2 do:^{
+                SLLog(@"inline story rate=%.1f muted=%d queue=%.2f media=%@", overFeed.player.rate, overFeed.player.muted,
+                      overFeed.queue ? SGSoundActualVolume(overFeed.queue) : -1, [self media]);
+                [self check:overFeed.player.rate > 0 && !overFeed.player.muted what:@"a story laid over the cold feed plays with sound"];
+                [self check:overFeed.queue && SGSoundActualVolume(overFeed.queue) > 0 what:@"and its own player keeps its sound"];
+                [self check:![[self media][@"mediaBlocked"] boolValue] what:@"nothing paused under that story"];
+                [self snap:@"sound-story-over-feed"];
+                [overFeed close];
+                [self after:1.2 do:next];
             }];
         },
         ^(void (^next)(void)) {

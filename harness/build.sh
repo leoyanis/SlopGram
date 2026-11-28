@@ -14,8 +14,9 @@ rm -rf "$APP" && mkdir -p "$APP" "$OUT/gen"
 SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator -isysroot "$SDK" \
     -fobjc-arc -fmodules -O0 -g -Wall -Wno-unused-function -I"$SRC" \
-    "$SRC/SGEngine.m" "$SRC/SGGate.m" "$SRC/SGOverlayView.m" "$OUT/gen/SGHooks.mm" "$OUT/gen/SGSideload.mm" Harness.m \
-    -framework UIKit -framework AVFoundation -framework Security -framework QuartzCore -lc++ \
+    "$SRC/SGEngine.m" "$SRC/SGGate.m" "$SRC/SGOverlayView.m" "$SRC/SGRebind.m" "$SRC/SGSound.m" "$SRC/SGLog.m" \
+    "$OUT/gen/SGHooks.mm" "$OUT/gen/SGSideload.mm" Harness.m \
+    -framework UIKit -framework AVFoundation -framework AudioToolbox -framework Security -framework QuartzCore -lc++ \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker entitlements.plist \
     -o "$APP/SlopLab"
 

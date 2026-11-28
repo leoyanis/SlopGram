@@ -31,7 +31,7 @@ Long-press previews are off everywhere (Explore, search, profiles, saved), since
 
 Your own reels are never limited: from your profile, trial reels, insights or the archive there's no cold start, nothing is counted and nothing locks, so you can check stats and edit or delete freely. If Instagram chains someone else's reel after yours, that one follows the normal rules again. Reels you saved skip the cold start and cost nothing; only a lock covers them.
 
-While a SlopGram screen is up, the video behind it is paused and muted. Until Reels or the feed is unlocked (waited out and not locked), videos stay silent everywhere else too: a profile's posts, Explore, search. Stories, messages and the camera always keep their sound.
+While a SlopGram screen is up, the video behind it is muted, Instagram's own player included, and paused where SlopGram can. Until Reels or the feed is unlocked (waited out and not locked), videos stay silent everywhere else too: a profile's posts, Explore, search. Stories, messages and the camera always keep their sound.
 
 ## Installing
 
@@ -53,6 +53,7 @@ cp signing.env.example signing.env   # fill in your team, certificate and profil
 
 - It installs next to the App Store Instagram. Delete that one, or you'll just drift back to it.
 - Re-signed Instagram normally logs you out on every restart and nags you to "update on TestFlight". SlopGram fixes both (`src/SlopGram/SGSideload.xm`).
+- SlopGram keeps a small log of what it decided (`slopgram-log.txt` in Instagram's Documents folder) for fixing it on a real phone. It never leaves the phone.
 - Push notifications don't work in a re-signed Instagram. Messages still arrive; you just don't get alerts.
 - Using a modified Instagram is against Instagram's terms. Your account could be restricted. Use it at your own risk.
 
