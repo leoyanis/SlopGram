@@ -15,15 +15,16 @@ typedef NS_ENUM(NSInteger, SGSurface) {
 // Instagram asks to change scrollEnabled; returns what it should actually be set to
 + (BOOL)scrollView:(UIScrollView *)scrollView wantsScrollEnabled:(BOOL)enabled;
 
-// Pull-to-refresh on reels hands you a fresh pile: that costs a unit
-+ (void)noteReelsRefreshed;
+// Instagram refreshed a reels controller (Reels icon tapped again, pull to refresh...): a fresh
+// pile costs a reel, and what comes after costs again even where you'd already been
++ (void)reelsRefreshedIn:(id)controller;
 
-// Video gate: players stay paused while a SlopGram screen covers reels
+// Video gate: players stay paused while a SlopGram screen covers reels or the feed
 + (BOOL)player:(AVPlayer *)player mayPlayAtRate:(float)rate;
 + (void)playerPaused:(AVPlayer *)player;
 
-// Sound gate: AVPlayers and audio renderers stay muted while blocked. Returns the value
-// setMuted: should actually get.
+// Sound gate: AVPlayers and audio renderers stay muted until what's on screen is unlocked
+// (stories, messages and the camera are never touched). Returns the value setMuted: should get.
 + (BOOL)media:(id)media wantsMuted:(BOOL)muted;
 + (void)audioRendererCreated:(AVSampleBufferAudioRenderer *)renderer;
 

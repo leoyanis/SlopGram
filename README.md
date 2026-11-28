@@ -6,8 +6,9 @@ Stories, posting and messages are untouched. Only scrolling Reels and the home f
 
 ## The rules
 
-- **Cold start.** The first time you open Reels after starting Instagram, you wait 30 seconds. Every other start in the past hour adds 15 seconds, up to 2 minutes. Leave the screen and the clock starts over.
+- **Cold start.** The first time you open Reels after starting Instagram, you wait 30 seconds. The home feed has its own wait of the same length: no posts show until it's done, but the stories row above it stays usable. Every other start in the past hour adds 15 seconds to both, up to 2 minutes. Leave the screen and its clock starts over.
 - **Free runs.** Each reel, and each screen of the home feed, uses up one unit of a short free run.
+- **Fresh piles cost.** Tapping the Reels icon again, pulling to refresh, or Instagram swapping in new reels any other way costs a reel, and every reel after that costs again, even where you'd already scrolled to. Tapping the Home icon to jump back up does the same for the feed. Scrolling back up yourself to rewatch is still free.
 - **Roulette.** When the run is empty, a wheel decides if you get another one. The coral slice is your chance.
 - **Lock.** Lose the spin, or hit a random freeze, and Reels and the feed stay locked until you restart Instagram, which brings back the cold start.
 
@@ -24,9 +25,13 @@ Between midnight and 6 am the spin pays half as often.
 
 In a simulation of 200,000 app starts where you keep scrolling and always spin, a start gives you 7.5 reels on average (median 4). Getting 30 or more happens in 0.08% of starts.
 
-Reels opened from messages follow the same rules and show a "Not now" button that takes you back to the chat.
+Reels people send you in chats get their own allowance: the first five a day play no matter what (no cold start, nothing counted, even while locked), and opening one of those again is free. Whatever Instagram chains after a sent reel, and any sent reel past the five, follows the normal rules, with a "Not now" button that takes you back to the chat.
 
-While a SlopGram screen is up, the video behind it is paused and muted.
+Long-press previews are off everywhere (Explore, search, profiles, saved), since they played reels in a pop-up that nothing counted.
+
+Your own reels are never limited: from your profile, trial reels, insights or the archive there's no cold start, nothing is counted and nothing locks, so you can check stats and edit or delete freely. If Instagram chains someone else's reel after yours, that one follows the normal rules again. Reels you saved skip the cold start and cost nothing; only a lock covers them.
+
+While a SlopGram screen is up, the video behind it is paused and muted. Until Reels or the feed is unlocked (waited out and not locked), videos stay silent everywhere else too: a profile's posts, Explore, search. Stories, messages and the camera always keep their sound.
 
 ## Installing
 

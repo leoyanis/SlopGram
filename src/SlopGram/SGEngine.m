@@ -3,6 +3,10 @@
 NSNotificationName const SGEngineDidChangeNotification = @"SGEngineDidChangeNotification";
 
 static NSString *const kColdStartsKey = @"slopgram.coldStarts";
+static NSString *const kChatReelsKey = @"slopgram.chatReels";
+
+// Reels opened from chats that skip every rule, per calendar day
+static const NSInteger kChatReelsPerDay = 5;
 
 // Cold start: 30 s, +15 s for every other cold start in the past hour, max 2 min
 static const NSTimeInterval kColdStartBase = 30;
@@ -32,11 +36,14 @@ static const double kNightWinFactor = 0.5;
 @property (nonatomic, readwrite) NSInteger wins;
 @property (nonatomic, readwrite) NSInteger unitsLeft;
 @property (nonatomic, readwrite) NSInteger unitsSeen;
-@property (nonatomic, readwrite) BOOL coldStartServed;
+@property (nonatomic) BOOL reelsColdServed;
+@property (nonatomic) BOOL feedColdServed;
 @property (nonatomic) NSTimeInterval coldDuration;     // 0 = not decided yet
-@property (nonatomic, strong) NSDate *coldDeadline;
+@property (nonatomic, strong) NSDate *reelsColdDeadline;
+@property (nonatomic, strong) NSDate *feedColdDeadline;
 @property (nonatomic) BOOL coldStartRecorded;
 @property (nonatomic) double streakSurvival;
+@property (nonatomic) BOOL noFreezeForTesting;
 @end
 
 @implementation SGEngine
@@ -90,12 +97,29 @@ static NSInteger SGRandomBetween(NSInteger lo, NSInteger hi) {
     self.lockReason = SGLockReasonNone;
     self.wins = 0;
     self.unitsSeen = 0;
-    self.coldStartServed = NO;
+    self.reelsColdServed = NO;
+    self.feedColdServed = NO;
     self.coldDuration = 0;
-    self.coldDeadline = nil;
+    self.reelsColdDeadline = nil;
+    self.feedColdDeadline = nil;
     self.coldStartRecorded = NO;
     self.streakSurvival = 1.0;
+    self.noFreezeForTesting = NO;
     self.unitsLeft = [self freshRun];
+}
+
+- (void)setFreeRunForTesting:(NSInteger)units {
+    self.state = SGGameStateFree;
+    self.lockReason = SGLockReasonNone;
+    self.unitsLeft = units;
+    self.noFreezeForTesting = YES;
+    [self changed];
+}
+
+- (void)lockForTesting:(SGLockReason)reason {
+    self.state = SGGameStateLocked;
+    self.lockReason = reason;
+    [self changed];
 }
 
 - (SGStage)stage {
@@ -155,28 +179,86 @@ static NSInteger SGRandomBetween(NSInteger lo, NSInteger hi) {
     [[NSUserDefaults standardUserDefaults] setObject:recent forKey:kColdStartsKey];
 }
 
-- (NSTimeInterval)coldStartRemaining {
-    if (self.coldStartServed) return 0;
+- (BOOL)coldStartServedFor:(SGCold)cold {
+    return cold == SGColdFeed ? self.feedColdServed : self.reelsColdServed;
+}
+
+- (BOOL)coldStartServed {
+    return self.reelsColdServed;
+}
+
+- (void)setServed:(BOOL)served for:(SGCold)cold {
+    if (cold == SGColdFeed) self.feedColdServed = served;
+    else self.reelsColdServed = served;
+}
+
+- (NSDate *)deadlineFor:(SGCold)cold {
+    return cold == SGColdFeed ? self.feedColdDeadline : self.reelsColdDeadline;
+}
+
+- (void)setDeadline:(NSDate *)deadline for:(SGCold)cold {
+    if (cold == SGColdFeed) self.feedColdDeadline = deadline;
+    else self.reelsColdDeadline = deadline;
+}
+
+- (NSTimeInterval)coldStartRemainingFor:(SGCold)cold {
+    if ([self coldStartServedFor:cold]) return 0;
 
     NSTimeInterval duration = [self coldStartDuration];
-    if (!self.coldDeadline) {
-        self.coldDeadline = [NSDate dateWithTimeIntervalSinceNow:duration * [SGEngine timeScale]];
+    if (![self deadlineFor:cold]) {
+        [self setDeadline:[NSDate dateWithTimeIntervalSinceNow:duration * [SGEngine timeScale]] for:cold];
+        // One launch is one cold start for the escalation, however many waits it has
         [self recordColdStart];
     }
 
-    NSTimeInterval remaining = [self.coldDeadline timeIntervalSinceNow] / [SGEngine timeScale];
+    NSTimeInterval remaining = [[self deadlineFor:cold] timeIntervalSinceNow] / [SGEngine timeScale];
     if (remaining <= 0) {
-        self.coldStartServed = YES;
-        self.coldDeadline = nil;
+        [self setServed:YES for:cold];
+        [self setDeadline:nil for:cold];
         [self changed];
         return 0;
     }
     return remaining;
 }
 
+- (void)coldStartAbandonedFor:(SGCold)cold {
+    if ([self coldStartServedFor:cold]) return;
+    [self setDeadline:nil for:cold];
+}
+
+- (NSTimeInterval)coldStartRemaining {
+    return [self coldStartRemainingFor:SGColdReels];
+}
+
 - (void)coldStartAbandoned {
-    if (self.coldStartServed) return;
-    self.coldDeadline = nil;
+    [self coldStartAbandonedFor:SGColdReels];
+}
+
+// MARK: Chat reels
+
+static NSString *SGToday(void) {
+    NSDateComponents *c = [[NSCalendar currentCalendar] components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay fromDate:[NSDate date]];
+    return [NSString stringWithFormat:@"%04ld-%02ld-%02ld", (long)c.year, (long)c.month, (long)c.day];
+}
+
+// Keys let through today
+- (NSArray<NSString *> *)chatReelsToday {
+    NSDictionary *stored = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kChatReelsKey];
+    NSArray *keys = stored[@"keys"];
+    if (![stored[@"day"] isEqual:SGToday()] || ![keys isKindOfClass:[NSArray class]]) return @[];
+    return keys;
+}
+
+- (NSInteger)chatReelsLeftToday {
+    return MAX(0, kChatReelsPerDay - (NSInteger)[self chatReelsToday].count);
+}
+
+- (BOOL)admitChatReel:(NSString *)key {
+    NSArray *today = [self chatReelsToday];
+    if ([today containsObject:key]) return YES;
+    if ((NSInteger)today.count >= kChatReelsPerDay) return NO;
+    [[NSUserDefaults standardUserDefaults] setObject:@{ @"day": SGToday(), @"keys": [today arrayByAddingObject:key] } forKey:kChatReelsKey];
+    return YES;
 }
 
 // MARK: Scrolling
@@ -186,7 +268,7 @@ static NSInteger SGRandomBetween(NSInteger lo, NSInteger hi) {
 
     self.unitsSeen += 1;
 
-    if (SGRandom() < [self stage].freeze) {
+    if (!self.noFreezeForTesting && SGRandom() < [self stage].freeze) {
         self.state = SGGameStateLocked;
         self.lockReason = SGLockReasonFreeze;
         [self changed];
