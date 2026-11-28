@@ -30,10 +30,34 @@
 }
 %end
 
-// Pull to refresh on Reels
+// Fresh reels: tapping the Reels icon again (Instagram 452), pull to refresh, and the other ways
+// Instagram swaps the pile. SGGate also catches unhooked ones by watching the pager itself.
+// The 452 methods' return types aren't known for sure, so these hand back whatever the
+// original left in the return register: right for void, BOOL and objects alike.
 %hook IGSundialFeedViewController
+- (long)triggerRefreshFromTabTap {
+    [SGGate reelsRefreshedIn:self];
+    return %orig;
+}
+
+- (long)triggerPullToRefresh {
+    [SGGate reelsRefreshedIn:self];
+    return %orig;
+}
+
+- (long)clearLoadedFeedMediaAndRefresh {
+    [SGGate reelsRefreshedIn:self];
+    return %orig;
+}
+
+- (long)sundialViewerInteractionCoordinatorWantsSundialFeedRefresh {
+    [SGGate reelsRefreshedIn:self];
+    return %orig;
+}
+
+// Older Instagram
 - (void)_refreshReelsWithParamsForNetworkRequest:(NSInteger)arg1 userDidPullToRefresh:(BOOL)arg2 {
-    [SGGate noteReelsRefreshed];
+    [SGGate reelsRefreshedIn:self];
     %orig(arg1, arg2);
 }
 %end
@@ -50,6 +74,27 @@
     }
     return objects;
 }
+%end
+
+// No long-press previews: on Explore (and every other grid) they were an unlimited reels
+// player in a pop-up. These three handlers answer both the old peek API and context menus
+// (Instagram 452); answering nil means a long press does nothing.
+%hook IGFeedPreviewHandler
+- (id)previewingContext:(id)context viewControllerForLocation:(CGPoint)location { return nil; }
+- (id)contextMenuInteraction:(id)interaction configurationForMenuAtLocation:(CGPoint)location { return nil; }
+- (id)contextMenuConfigurationForCollectionViewCell:(id)cell collectionView:(id)collectionView viewController:(id)viewController location:(CGPoint)location { return nil; }
+%end
+
+%hook IGFeedPreviewingHandler
+- (id)previewingContext:(id)context viewControllerForLocation:(CGPoint)location { return nil; }
+- (id)contextMenuInteraction:(id)interaction configurationForMenuAtLocation:(CGPoint)location { return nil; }
+- (id)contextMenuConfigurationForCollectionViewCell:(id)cell collectionView:(id)collectionView viewController:(id)viewController location:(CGPoint)location { return nil; }
+%end
+
+%hook IGFeedItemPreviewingHandler
+- (id)previewingContext:(id)context viewControllerForLocation:(CGPoint)location { return nil; }
+- (id)contextMenuInteraction:(id)interaction configurationForMenuAtLocation:(CGPoint)location { return nil; }
+- (id)contextMenuConfigurationForCollectionViewCell:(id)cell collectionView:(id)collectionView viewController:(id)viewController location:(CGPoint)location { return nil; }
 %end
 
 // Keep video paused behind SlopGram's screens

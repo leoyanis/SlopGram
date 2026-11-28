@@ -2,10 +2,12 @@
 #import "SGEngine.h"
 #import "SGOverlayView.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static const void *kWatcherKey = &kWatcherKey;
 static const void *kWantsPlayKey = &kWantsPlayKey;
 static const void *kWantsMuteKey = &kWantsMuteKey;
+static const void *kRefusedAtKey = &kRefusedAtKey;
 
 // MARK: Watcher
 
@@ -18,11 +20,27 @@ static const void *kWantsMuteKey = &kWantsMuteKey;
 @property (nonatomic) BOOL blocking;
 @property (nonatomic) BOOL onScreen;
 @property (nonatomic) BOOL hasExit;
+@property (nonatomic) NSInteger kindIndex;
+@property (nonatomic) CFTimeInterval kindSince;
+@property (nonatomic) NSInteger openIndex;      // the reel the viewer opened on
+@property (nonatomic) NSInteger chatAdmitted;   // 0 undecided, 1 within today's chat reels, -1 not
+@property (nonatomic) NSInteger lastKind;
+@property (nonatomic) BOOL wouldBlock;          // what's on it isn't unlocked: keep it quiet
+// Fresh piles: Instagram jumping back up or swapping the reels makes what comes next cost again
+@property (nonatomic) NSInteger lastIndex;      // page index on the last tick
+@property (nonatomic) CFTimeInterval lastPan;   // the user's finger last moved it
+@property (nonatomic) CFTimeInterval lowerUntil;  // until then maxIndex follows the index down
+@property (nonatomic) CFTimeInterval pileChargedAt;
+@property (nonatomic) BOOL pileFresh;           // a refresh was paid for and nothing counted since
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *pks;  // reel seen at each index
 @end
 
 @implementation SGWatcher
 - (void)dealloc {
     [_overlay removeFromSuperview];
+}
+- (void)userPanned:(UIPanGestureRecognizer *)pan {
+    self.lastPan = CACurrentMediaTime();
 }
 @end
 
@@ -67,11 +85,13 @@ static void SGTrack(NSHashTable *table, id object) {
     }
 }
 
-static BOOL SGMediaBlocked = NO;
+static BOOL SGMediaBlocked = NO;   // a SlopGram screen is up: video paused and muted
+static BOOL SGSoundBlocked = NO;   // nothing is unlocked for what's on screen: muted
+static BOOL SGOwesResume = NO;     // players were paused for a screen and haven't been restarted
 static BOOL SGPausingInternally = NO;
 static BOOL SGSettingScroll = NO;
 static BOOL SGTicking = NO;
-static CFTimeInterval SGColdHiddenSince = 0;
+static CFTimeInterval SGColdHiddenSince[2] = { 0, 0 };   // per SGCold
 
 // MARK: Geometry helpers
 
@@ -174,6 +194,258 @@ static void (^SGExitAction(UIScrollView *sv))(void) {
     return nil;
 }
 
+// MARK: Whose reel is this
+
+// Your own reels (profile, trial reels, insights, archive) are never limited. Reels you saved
+// skip the cold start and cost nothing; only a lock covers them. The reel someone sent you in a
+// chat is never limited either, five a day; whatever Instagram chains after it is.
+typedef NS_ENUM(NSInteger, SGReelKind) {
+    SGReelKindPending,  // Instagram hasn't filled the cell in yet
+    SGReelKindOther,
+    SGReelKindSaved,
+    SGReelKindOwn,
+    SGReelKindChat
+};
+
+// Calls an object-returning getter if there is one. Instagram's models are read through the
+// runtime, so a renamed property just means "don't know", never a crash.
+static id SGGet(id object, NSString *name) {
+    SEL sel = NSSelectorFromString(name);
+    if (!object || ![object respondsToSelector:sel]) return nil;
+    NSMethodSignature *signature = [object methodSignatureForSelector:sel];
+    if (signature.numberOfArguments != 2 || signature.methodReturnType[0] != '@') return nil;
+    @try {
+        return ((id (*)(id, SEL))objc_msgSend)(object, sel);
+    } @catch (__unused id e) {
+        return nil;
+    }
+}
+
+static NSString *SGPk(id object) {
+    id pk = SGGet(object, @"pk");
+    if ([pk isKindOfClass:[NSNumber class]]) return [pk stringValue];
+    return [pk isKindOfClass:[NSString class]] && [pk length] ? pk : nil;
+}
+
+// IGMedia, or a list item wrapping one
+static id SGUnwrapMedia(id item) {
+    if (SGGet(item, @"user") || SGGet(item, @"owner")) return item;
+    return SGGet(item, @"media") ?: SGGet(item, @"video") ?: item;
+}
+
+// The reels viewer controller keeps the IGMedia list it pages through (Instagram 452)
+static UIViewController *SGReelsController(UIScrollView *sv) {
+    for (UIViewController *vc = SGViewControllerFor(sv); vc; vc = vc.parentViewController) {
+        if ([vc respondsToSelector:NSSelectorFromString(@"mediaList")] || [vc respondsToSelector:NSSelectorFromString(@"currentPlaybackMedia")]) return vc;
+    }
+    return nil;
+}
+
+static UICollectionViewCell *SGCenterCell(UIScrollView *sv) {
+    if (![sv isKindOfClass:[UICollectionView class]]) return nil;
+    CGPoint center = CGPointMake(CGRectGetMidX(sv.bounds), CGRectGetMidY(sv.bounds));
+    for (UICollectionViewCell *cell in ((UICollectionView *)sv).visibleCells) {
+        if (CGRectContainsPoint(cell.frame, center)) return cell;
+    }
+    return nil;
+}
+
+// The media on the reel in the middle of the pager. Video cells know their media pk; photo
+// cells hold the IGMedia itself.
+static id SGCurrentMedia(UIViewController *vc, UICollectionViewCell *cell) {
+    NSArray *list = SGGet(vc, @"mediaList");
+    if (![list isKindOfClass:[NSArray class]]) list = nil;
+
+    NSMutableArray<UIView *> *queue = cell ? [NSMutableArray arrayWithObject:cell] : [NSMutableArray array];
+    for (NSInteger seen = 0; queue.count && seen < 60; seen++) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+
+        id pk = SGGet(view, @"mediaPk");
+        if ([pk isKindOfClass:[NSString class]] && [pk length]) {
+            for (id item in list) {
+                id media = SGUnwrapMedia(item);
+                if ([pk isEqualToString:SGPk(media) ?: @""] || [pk isEqualToString:SGPk(item) ?: @""]) return media;
+            }
+            break;
+        }
+        id media = SGGet(view, @"media");
+        Ivar ivar = media ? NULL : class_getInstanceVariable([view class], "_media");
+        if (ivar && ivar_getTypeEncoding(ivar)[0] == '@') media = object_getIvar(view, ivar);
+        if (media && SGPk(media)) return media;
+
+        [queue addObjectsFromArray:view.subviews];
+    }
+
+    id current = SGGet(vc, @"currentPlaybackMedia");
+    return current ? SGUnwrapMedia(current) : nil;
+}
+
+// Which reel a cell shows, read from the cell alone (the controller's "current" media can lag
+// behind when Instagram swaps the reels)
+static NSString *SGCellPk(UICollectionViewCell *cell) {
+    NSMutableArray<UIView *> *queue = cell ? [NSMutableArray arrayWithObject:cell] : [NSMutableArray array];
+    for (NSInteger seen = 0; queue.count && seen < 60; seen++) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        id pk = SGGet(view, @"mediaPk");
+        if ([pk isKindOfClass:[NSString class]] && [pk length]) return pk;
+        id media = SGGet(view, @"media");
+        Ivar ivar = media ? NULL : class_getInstanceVariable([view class], "_media");
+        if (ivar && ivar_getTypeEncoding(ivar)[0] == '@') media = object_getIvar(view, ivar);
+        NSString *mediaPk = SGPk(media);
+        if (mediaPk) return mediaPk;
+        [queue addObjectsFromArray:view.subviews];
+    }
+    return nil;
+}
+
+static NSString *SGMyPk(NSArray *holders) {
+    for (id holder in holders) {
+        id session = SGGet(holder, @"userSession");
+        NSString *pk = SGPk(session) ?: SGPk(SGGet(session, @"user"));
+        if (pk) return pk;
+    }
+    return nil;
+}
+
+// 1 saved, 0 not, -1 can't tell
+static int SGSavedFlag(id media) {
+    id flag = SGGet(media, @"hasViewerSaved");
+    if ([flag respondsToSelector:@selector(boolValue)]) return [flag boolValue] ? 1 : 0;
+    id collections = SGGet(media, @"savedCollectionIds");
+    if ([collections isKindOfClass:[NSArray class]] && [collections count]) return 1;
+    return -1;
+}
+
+static void SGCollectControllers(UIViewController *vc, NSMutableArray *out) {
+    if (!vc || out.count > 40) return;
+    [out addObject:vc];
+    for (UIViewController *child in vc.childViewControllers) SGCollectControllers(child, out);
+}
+
+// The screen the viewer was opened from: the one right under it in the navigation stack, or
+// whatever presented it
+static void SGOpenedFrom(UIScrollView *sv, BOOL *own, BOOL *saved, BOOL *chat) {
+    UIViewController *child = SGViewControllerFor(sv);
+    while (child.parentViewController && ![child.parentViewController isKindOfClass:[UINavigationController class]]) {
+        child = child.parentViewController;
+    }
+    NSMutableArray<UIViewController *> *from = [NSMutableArray array];
+    UINavigationController *nav = (UINavigationController *)child.parentViewController;
+    NSUInteger index = [nav isKindOfClass:[UINavigationController class]] ? [nav.viewControllers indexOfObject:child] : NSNotFound;
+    if (index != NSNotFound && index > 0) {
+        SGCollectControllers(nav.viewControllers[index - 1], from);
+    } else {
+        UIViewController *root = child;
+        while (root.parentViewController) root = root.parentViewController;
+        UIViewController *presenter = root.presentingViewController;
+        if ([presenter isKindOfClass:[UITabBarController class]]) presenter = ((UITabBarController *)presenter).selectedViewController;
+        if ([presenter isKindOfClass:[UINavigationController class]]) presenter = ((UINavigationController *)presenter).topViewController;
+        SGCollectControllers(presenter, from);
+    }
+
+    for (UIViewController *vc in from) {
+        NSString *name = NSStringFromClass([vc class]);
+        for (NSString *marker in @[@"SeeAllTrials", @"CreatorActivationTrial", @"Insights", @"Archive", @"ProfessionalDashboard", @"SelfProfile"]) {
+            if ([name containsString:marker]) *own = YES;
+        }
+        for (NSString *marker in @[@"Saved", @"SaveCollection", @"SaveHome"]) {
+            if ([name containsString:marker]) *saved = YES;
+        }
+        // A chat, its replies, or the chat's shared media
+        for (NSString *marker in @[@"IGDirectThread", @"IGDirectLightweightThread", @"IGDirectRepliesThread", @"IGDirectAggregatedMedia"]) {
+            if ([name containsString:marker]) *chat = YES;
+        }
+    }
+}
+
+// Opened from a chat: *chatKey says which reel this is (its pk, or the viewer when unknown)
+static SGReelKind SGReelKindOf(UIScrollView *sv, NSString **chatKey) {
+    UIViewController *vc = SGReelsController(sv);
+    UICollectionViewCell *cell = SGCenterCell(sv);
+    id media = SGCurrentMedia(vc, cell);
+    NSString *me = SGMyPk(@[vc ?: NSNull.null, cell ?: NSNull.null, sv.window ?: NSNull.null]);
+    BOOL fromOwn = NO, fromSaved = NO, fromChat = NO;
+    SGOpenedFrom(sv, &fromOwn, &fromSaved, &fromChat);
+    if (fromChat && chatKey) *chatKey = SGPk(media) ?: [NSString stringWithFormat:@"viewer-%p", vc ?: (id)sv];
+
+    if (media) {
+        // Who posted it beats where it was opened from: a viewer opened on your profile can
+        // still chain into other people's reels
+        NSString *owner = SGPk(SGGet(media, @"user") ?: SGGet(media, @"owner"));
+        if (owner && me) {
+            if ([owner isEqualToString:me]) return SGReelKindOwn;
+        } else if (fromOwn) {
+            return SGReelKindOwn;
+        }
+        int saved = SGSavedFlag(media);
+        if (saved == 1 || (saved == -1 && fromSaved)) return SGReelKindSaved;
+        return SGReelKindOther;
+    }
+
+    NSString *source = SGGet(vc, @"sourceProfileUserID");
+    if (fromOwn || (me && [source isKindOfClass:[NSString class]] && [source isEqualToString:me])) return SGReelKindOwn;
+    if (fromSaved) return SGReelKindSaved;
+    return vc ? SGReelKindPending : SGReelKindOther;
+}
+
+// MARK: Sound elsewhere
+
+static UIWindow *SGKeyWindow(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow) return window;
+        }
+    }
+    return nil;
+}
+
+// Reels or the feed is open for scrolling
+static BOOL SGUnlocked(void) {
+    SGEngine *engine = [SGEngine shared];
+    return engine.state == SGGameStateFree && ([engine coldStartServedFor:SGColdReels] || [engine coldStartServedFor:SGColdFeed]);
+}
+
+// Videos away from Reels and the feed (a profile's posts, Explore, search, the audio page) stay
+// silent until something is unlocked. Stories, messages, calls and the camera are never touched,
+// and anything that looks like one of them wins.
+static BOOL SGBrowsingScreenUp(void) {
+    UIWindow *window = SGKeyWindow();
+    if (!window) return NO;
+
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    UIView *hit = [window hitTest:CGPointMake(CGRectGetMidX(window.bounds), CGRectGetMidY(window.bounds)) withEvent:nil];
+    for (UIResponder *responder = hit; responder; responder = responder.nextResponder) {
+        if (![responder isKindOfClass:[UIViewController class]]) continue;
+        // Containers say nothing about what's showing
+        if ([responder isKindOfClass:[UITabBarController class]] || responder == window.rootViewController) break;
+        [names addObject:NSStringFromClass([responder class])];
+    }
+    UIViewController *top = window.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if (top && top != window.rootViewController) [names addObject:NSStringFromClass([top class])];
+
+    static NSArray *untouched, *browsing;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        untouched = @[@"Story", @"Stories", @"Direct", @"Inbox", @"Thread", @"Camera", @"Creation", @"Composer", @"Capture",
+                      @"Editor", @"Edit", @"Gallery", @"Picker", @"Upload", @"Share", @"Live", @"Call", @"RTC", @"Note"];
+        browsing = @[@"ContextualFeed", @"Feed", @"Explore", @"Profile", @"Search", @"Discovery", @"AudioPage", @"Sundial", @"Clips", @"Grid"];
+    });
+    BOOL found = NO;
+    for (NSString *name in names) {
+        for (NSString *marker in untouched) {
+            if ([name containsString:marker]) return NO;
+        }
+        for (NSString *marker in browsing) {
+            if ([name containsString:marker]) found = YES;
+        }
+    }
+    return found;
+}
+
 // MARK: Gate
 
 @implementation SGGate
@@ -205,13 +477,20 @@ static void (^SGExitAction(UIScrollView *sv))(void) {
     watcher.scrollView = scrollView;
     watcher.surface = surface;
     watcher.igWantsScroll = scrollView.scrollEnabled;
+    watcher.kindIndex = NSIntegerMin;
+    watcher.openIndex = NSIntegerMin;
+    watcher.lastIndex = NSIntegerMin;
+    watcher.pks = [NSMutableDictionary dictionary];
+    [scrollView.panGestureRecognizer addTarget:watcher action:@selector(userPanned:)];
     // Opening a reel counts as watching it; the feed's first screen is free
     watcher.maxIndex = surface == SGSurfaceReels ? -1 : SGPageIndex(scrollView, surface);
     objc_setAssociatedObject(scrollView, kWatcherKey, watcher, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [SGWatchers() addObject:watcher];
 
     [self startTimerIfNeeded];
-    [self tick:watcher];
+    // The whole pass, so sound is settled before the first frame plays
+    if (SGTicking) [self tick:watcher];
+    else [self tickAll];
 }
 
 + (BOOL)scrollView:(UIScrollView *)scrollView wantsScrollEnabled:(BOOL)enabled {
@@ -221,53 +500,144 @@ static void (^SGExitAction(UIScrollView *sv))(void) {
     return watcher.blocking ? NO : enabled;
 }
 
-+ (void)noteReelsRefreshed {
-    [[SGEngine shared] registerUnit];
-    for (SGWatcher *watcher in SGWatchers().allObjects) {
-        if (watcher.surface == SGSurfaceReels) watcher.maxIndex = 0;
++ (void)reelsRefreshedIn:(id)controller {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [SGGate reelsRefreshedIn:controller]; });
+        return;
     }
+    UIView *root = [controller isKindOfClass:[UIViewController class]] && [controller isViewLoaded] ? [controller view] : nil;
+    SGEngine *engine = [SGEngine shared];
+    CFTimeInterval now = CACurrentMediaTime();
+    for (SGWatcher *watcher in SGWatchers().allObjects) {
+        UIScrollView *sv = watcher.scrollView;
+        if (watcher.surface != SGSurfaceReels || !sv) continue;
+        if (root && ![sv isDescendantOfView:root]) continue;
+
+        // Whatever comes now costs again, even where you'd already been
+        watcher.lowerUntil = now + 3;
+        watcher.maxIndex = MIN(watcher.maxIndex, SGPageIndex(sv, watcher.surface));
+
+        // The fresh pile itself costs a reel: once per refresh (Instagram can call more than one
+        // of these for one tap), and only while you're freely scrolling other people's reels
+        BOOL counting = watcher.onScreen && !watcher.overlay && watcher.lastKind == SGReelKindOther &&
+                        engine.state == SGGameStateFree && engine.coldStartServed;
+        if (counting && now - watcher.pileChargedAt > 2) {
+            watcher.pileChargedAt = now;
+            watcher.pileFresh = YES;
+            [watcher.pks removeAllObjects];
+            [engine registerUnit];
+        }
+    }
+}
+
+// Instagram jumping back up on its own (the Reels or Home icon tapped again, a refresh) hands
+// you a fresh pile: for a moment the high-water mark follows you down, so what comes next costs
+// again. Going back up with your own finger to rewatch stays free.
++ (void)noteJumps:(SGWatcher *)watcher index:(NSInteger)index {
+    UIScrollView *sv = watcher.scrollView;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (sv.isTracking || sv.isDragging || sv.isDecelerating) watcher.lastPan = now;
+    BOOL yourFinger = now - watcher.lastPan < 0.8;
+    if (watcher.lastIndex != NSIntegerMin && index < watcher.lastIndex && !yourFinger) {
+        watcher.lowerUntil = now + 3;
+    }
+    if (now < watcher.lowerUntil) watcher.maxIndex = MIN(watcher.maxIndex, index);
+    watcher.lastIndex = index;
+}
+
+// Instagram swapping the reels under you (pull to refresh, or a refresh nothing told us about):
+// a different reel where you'd already been is a new one, and so is everything after it
++ (void)noteReel:(SGWatcher *)watcher index:(NSInteger)index {
+    if (watcher.surface != SGSurfaceReels) return;
+    // Give Instagram a moment to fill a cell in after paging
+    if (CACurrentMediaTime() - watcher.kindSince < 0.6) return;
+    NSString *pk = SGCellPk(SGCenterCell(watcher.scrollView));
+    if (!pk) return;
+    NSString *before = watcher.pks[@(index)];
+    if (before && ![before isEqualToString:pk]) {
+        [watcher.pks removeAllObjects];
+        if (watcher.pileFresh) watcher.pileFresh = NO;   // that refresh was already paid for
+        else watcher.maxIndex = MIN(watcher.maxIndex, index - 1);
+    }
+    watcher.pks[@(index)] = pk;
 }
 
 // MARK: Ticking
 
-+ (SGOverlayMode)desiredModeFor:(SGSurface)surface {
-    SGEngine *engine = [SGEngine shared];
-    if (surface == SGSurfaceReels && !engine.coldStartServed) return SGOverlayModeColdStart;
-
-    switch (engine.state) {
-        case SGGameStateFree:
-            return SGOverlayModeNone;
-        case SGGameStateSpinPending:
-            return SGOverlayModeRoulette;
-        case SGGameStateLocked:
-            if (surface == SGSurfaceFeed) return SGOverlayModeFeedLocked;
-            return engine.lockReason == SGLockReasonFreeze ? SGOverlayModeFrozen : SGOverlayModeLocked;
++ (SGReelKind)kindFor:(SGWatcher *)watcher {
+    if (watcher.surface != SGSurfaceReels) return SGReelKindOther;
+    UIScrollView *sv = watcher.scrollView;
+    NSInteger index = SGPageIndex(sv, watcher.surface);
+    if (index != watcher.kindIndex) {
+        watcher.kindIndex = index;
+        watcher.kindSince = CACurrentMediaTime();
     }
-    return SGOverlayModeNone;
+    if (watcher.openIndex == NSIntegerMin) watcher.openIndex = index;
+    NSString *chatKey = nil;
+    SGReelKind kind = SGReelKindOf(sv, &chatKey);
+    // Still can't tell after a moment (an ad, a renamed property): treat it like anyone's reel
+    if (kind == SGReelKindPending && CACurrentMediaTime() - watcher.kindSince > 0.6) kind = SGReelKindOther;
+
+    // The reel that was sent to you, decided once per opening. Re-opening it later is free.
+    if (chatKey && index == watcher.openIndex && (kind == SGReelKindOther || kind == SGReelKindSaved)) {
+        if (watcher.chatAdmitted == 0) watcher.chatAdmitted = [[SGEngine shared] admitChatReel:chatKey] ? 1 : -1;
+        if (watcher.chatAdmitted == 1) kind = SGReelKindChat;
+    }
+    watcher.lastKind = kind;
+    return kind;
+}
+
++ (SGOverlayMode)lockModeFor:(SGSurface)surface {
+    if (surface == SGSurfaceFeed) return SGOverlayModeFeedLocked;
+    return [SGEngine shared].lockReason == SGLockReasonFreeze ? SGOverlayModeFrozen : SGOverlayModeLocked;
+}
+
++ (SGOverlayMode)desiredModeFor:(SGSurface)surface kind:(SGReelKind)kind {
+    SGEngine *engine = [SGEngine shared];
+    if (kind == SGReelKindOwn || kind == SGReelKindChat) return SGOverlayModeNone;
+    // Locked is locked: no point sitting through a cold start first
+    if (engine.state == SGGameStateLocked) return [self lockModeFor:surface];
+    if (kind == SGReelKindSaved) return SGOverlayModeNone;
+
+    // Reels and the feed each have their own wait
+    if (surface == SGSurfaceFeed && ![engine coldStartServedFor:SGColdFeed]) return SGOverlayModeFeedColdStart;
+    if (surface == SGSurfaceReels && ![engine coldStartServedFor:SGColdReels]) return SGOverlayModeColdStart;
+
+    return engine.state == SGGameStateSpinPending ? SGOverlayModeRoulette : SGOverlayModeNone;
 }
 
 + (void)tickAll {
     if (SGTicking) return;
     SGTicking = YES;
-    BOOL block = NO;
-    BOOL coldVisible = NO;
+    BOOL block = NO, quiet = NO, gatedOnScreen = NO;
+    BOOL coldVisible[2] = { NO, NO };
     for (SGWatcher *watcher in SGWatchers().allObjects) {
         [self tick:watcher];
-        if (watcher.overlay && watcher.onScreen) block = YES;
-        if (watcher.onScreen && watcher.overlay.mode == SGOverlayModeColdStart) coldVisible = YES;
+        if (!watcher.onScreen) continue;
+        gatedOnScreen = YES;
+        if (watcher.overlay) block = YES;
+        if (watcher.wouldBlock) quiet = YES;
+        if (watcher.overlay.mode == SGOverlayModeColdStart) coldVisible[SGColdReels] = YES;
+        if (watcher.overlay.mode == SGOverlayModeFeedColdStart) coldVisible[SGColdFeed] = YES;
     }
     SGTicking = NO;
-    [self setMediaBlocked:block];
+    if (!gatedOnScreen && !SGUnlocked() && SGBrowsingScreenUp()) quiet = YES;
+    [self setMediaBlocked:block quiet:quiet];
+    // Restart what a screen paused only once you're looking at Reels or the feed and it's open,
+    // never because you went off to a story or a chat with the reels still paused behind
+    if (!block) [self resumeAll:gatedOnScreen && !quiet];
 
-    // The cold start clock only runs while you sit and look at it. Switch tabs, back out of
-    // a shared reel, whatever: a second away and it starts over.
+    // A cold start clock only runs while you sit and look at it. Switch tabs, back out of a
+    // shared reel, open a story: a second away and that clock starts over.
     SGEngine *engine = [SGEngine shared];
-    if (coldVisible || engine.coldStartServed) {
-        SGColdHiddenSince = 0;
-    } else if (SGColdHiddenSince == 0) {
-        SGColdHiddenSince = CACurrentMediaTime();
-    } else if (CACurrentMediaTime() - SGColdHiddenSince > 1.0) {
-        [engine coldStartAbandoned];
+    for (SGCold cold = SGColdReels; cold <= SGColdFeed; cold++) {
+        if (coldVisible[cold] || [engine coldStartServedFor:cold]) {
+            SGColdHiddenSince[cold] = 0;
+        } else if (SGColdHiddenSince[cold] == 0) {
+            SGColdHiddenSince[cold] = CACurrentMediaTime();
+        } else if (CACurrentMediaTime() - SGColdHiddenSince[cold] > 1.0) {
+            [engine coldStartAbandonedFor:cold];
+        }
     }
 }
 
@@ -305,12 +675,20 @@ static void (^SGExitAction(UIScrollView *sv))(void) {
 
     if (!SGIsEligible(sv, watcher.surface)) {
         watcher.onScreen = NO;
+        watcher.wouldBlock = NO;
         return;
     }
 
     BOOL onScreen = SGIsOnScreen(sv);
     watcher.onScreen = onScreen;
-    SGOverlayMode want = [self desiredModeFor:watcher.surface];
+    NSInteger index = SGPageIndex(sv, watcher.surface);
+    [self noteJumps:watcher index:index];
+    SGReelKind kind = [self kindFor:watcher];
+    // Until Instagram has filled the reel in, it's quiet if it would turn out to be covered
+    watcher.wouldBlock = [self desiredModeFor:watcher.surface kind:kind == SGReelKindPending ? SGReelKindOther : kind] != SGOverlayModeNone;
+    // Decide once Instagram has filled the reel in, so your own reels don't flash a screen
+    if (kind == SGReelKindPending && !watcher.overlay) return;
+    SGOverlayMode want = [self desiredModeFor:watcher.surface kind:kind];
 
     if (watcher.overlay.busy) {
         watcher.overlay.onScreen = onScreen;
@@ -321,10 +699,14 @@ static void (^SGExitAction(UIScrollView *sv))(void) {
         [self removeOverlay:watcher];
         [self setBlocking:NO watcher:watcher];
 
-        if (onScreen && engine.state == SGGameStateFree) {
-            NSInteger index = SGPageIndex(sv, watcher.surface);
+        // Your own, saved and chat reels don't count
+        if (onScreen && kind != SGReelKindOther) {
+            watcher.maxIndex = MAX(watcher.maxIndex, index);
+        } else if (onScreen && engine.state == SGGameStateFree) {
+            [self noteReel:watcher index:index];
             while (index > watcher.maxIndex && engine.state == SGGameStateFree) {
                 watcher.maxIndex += 1;
+                watcher.pileFresh = NO;
                 [engine registerUnit];
             }
             watcher.maxIndex = MAX(watcher.maxIndex, index);
@@ -354,7 +736,8 @@ static void (^SGExitAction(UIScrollView *sv))(void) {
         watcher.hasExit = NO;
     }
 
-    if (want == SGOverlayModeFeedLocked && overlay.mode != SGOverlayModeFeedLocked) {
+    BOOL underTray = want == SGOverlayModeFeedLocked || want == SGOverlayModeFeedColdStart;
+    if (underTray && overlay.mode != SGOverlayModeFeedLocked && overlay.mode != SGOverlayModeFeedColdStart) {
         // Back to the top so the story tray stays in reach
         [sv setContentOffset:CGPointMake(sv.contentOffset.x, -sv.adjustedContentInset.top) animated:YES];
     }
@@ -362,7 +745,7 @@ static void (^SGExitAction(UIScrollView *sv))(void) {
     [self setBlocking:YES watcher:watcher];
 
     CGRect frame = sv.frame;
-    if (want == SGOverlayModeFeedLocked) {
+    if (underTray) {
         CGFloat clearance = SGTrayClearance(sv);
         frame.origin.y += clearance;
         frame.size.height -= clearance;
@@ -402,7 +785,11 @@ static void SGSetWantsPlay(AVPlayer *player, BOOL wants) {
     }
     SGTrack(SGPlayers(), player);
     SGSetWantsPlay(player, YES);
-    if (SGMediaBlocked && !player.muted) [self muteMedia:player];
+    if (SGSoundBlocked && !player.muted) [self muteMedia:player];
+    if (SGMediaBlocked) {
+        SGOwesResume = YES;
+        objc_setAssociatedObject(player, kRefusedAtKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     return !SGMediaBlocked;
 }
 
@@ -410,20 +797,22 @@ static void SGSetWantsPlay(AVPlayer *player, BOOL wants) {
     if (!SGPausingInternally) SGSetWantsPlay(player, NO);
 }
 
-// Sound: anything that plays audio gets muted while blocked, and Instagram's own attempts to
-// unmute are remembered and applied once the screen goes away.
+// Sound: anything that plays audio stays muted until what you're looking at is unlocked, and
+// Instagram's own attempts to unmute are remembered and applied once it is.
 static BOOL SGMutingInternally = NO;
 
 + (BOOL)media:(id)media wantsMuted:(BOOL)muted {
     if (SGMutingInternally) return muted;
     objc_setAssociatedObject(media, kWantsMuteKey, @(muted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Track it now: a player muted here may only start playing after the sound is back
     if ([media isKindOfClass:[AVSampleBufferAudioRenderer class]]) SGTrack(SGRenderers(), media);
-    return muted || SGMediaBlocked;
+    else if ([media isKindOfClass:[AVPlayer class]]) SGTrack(SGPlayers(), media);
+    return muted || SGSoundBlocked;
 }
 
 + (void)audioRendererCreated:(AVSampleBufferAudioRenderer *)renderer {
     SGTrack(SGRenderers(), renderer);
-    if (SGMediaBlocked) [self muteMedia:renderer];
+    if (SGSoundBlocked) [self muteMedia:renderer];
 }
 
 + (void)muteMedia:(id)media {
@@ -438,27 +827,53 @@ static BOOL SGMutingInternally = NO;
 
 + (void)unmuteMedia:(id)media {
     NSNumber *wanted = objc_getAssociatedObject(media, kWantsMuteKey);
-    if (!wanted) return;
+    if (!wanted || [media isMuted] == wanted.boolValue) return;
     SGMutingInternally = YES;
     [media setMuted:wanted.boolValue];
     SGMutingInternally = NO;
 }
 
+// Between full passes, keep whatever quiet the last pass decided
 + (void)setMediaBlocked:(BOOL)blocked {
-    if (blocked == SGMediaBlocked) {
-        if (blocked) [self pauseAll];
-        return;
-    }
-    SGMediaBlocked = blocked;
+    [self setMediaBlocked:blocked quiet:SGSoundBlocked];
+}
 
++ (void)setMediaBlocked:(BOOL)blocked quiet:(BOOL)quiet {
+    SGMediaBlocked = blocked;
+    SGSoundBlocked = quiet || blocked;
+
+    // Every pass, so players that started (or were muted) since get caught too
     if (blocked) {
         [self pauseAll];
+    } else if (SGSoundBlocked) {
+        [self muteAll];
     } else {
         for (AVPlayer *player in SGAll(SGPlayers())) [self unmuteMedia:player];
         for (AVSampleBufferAudioRenderer *renderer in SGAll(SGRenderers())) [self unmuteMedia:renderer];
-        for (AVPlayer *player in SGAll(SGPlayers())) {
-            if (SGWantsPlay(player) && player.rate == 0) [player play];
-        }
+    }
+}
+
+// Players a screen paused come back only when asked to; one Instagram started a moment ago,
+// just as you left a covered screen, always does
++ (void)resumeAll:(BOOL)paused {
+    BOOL all = paused && SGOwesResume;
+    if (all) SGOwesResume = NO;
+    CFTimeInterval now = CACurrentMediaTime();
+    for (AVPlayer *player in SGAll(SGPlayers())) {
+        if (!SGWantsPlay(player) || player.rate != 0) continue;
+        NSNumber *refused = objc_getAssociatedObject(player, kRefusedAtKey);
+        if (!all && !(refused && now - refused.doubleValue < 1.0)) continue;
+        objc_setAssociatedObject(player, kRefusedAtKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [player play];
+    }
+}
+
++ (void)muteAll {
+    for (AVPlayer *player in SGAll(SGPlayers())) {
+        if (!player.muted) [self muteMedia:player];
+    }
+    for (AVSampleBufferAudioRenderer *renderer in SGAll(SGRenderers())) {
+        if (!renderer.muted) [self muteMedia:renderer];
     }
 }
 
@@ -466,7 +881,10 @@ static BOOL SGMutingInternally = NO;
     SGPausingInternally = YES;
     for (AVPlayer *player in SGAll(SGPlayers())) {
         if (!player.muted) [self muteMedia:player];
-        if (player.rate != 0) [player pause];
+        if (player.rate != 0) {
+            [player pause];
+            SGOwesResume = YES;
+        }
     }
     SGPausingInternally = NO;
     for (AVSampleBufferAudioRenderer *renderer in SGAll(SGRenderers())) {
@@ -489,6 +907,7 @@ static BOOL SGMutingInternally = NO;
             @"maxIndex": @(watcher.maxIndex),
             @"index": @(SGPageIndex(sv, watcher.surface)),
             @"hasExit": @(watcher.hasExit),
+            @"kind": watcher.surface == SGSurfaceReels ? @[@"pending", @"other", @"saved", @"own", @"chat"][watcher.lastKind] : @"other",
             @"overlayFrame": watcher.overlay ? NSStringFromCGRect(watcher.overlay.frame) : @"-",
         }];
     }
@@ -501,7 +920,7 @@ static BOOL SGMutingInternally = NO;
     for (AVSampleBufferAudioRenderer *renderer in SGAll(SGRenderers())) {
         if (!renderer.muted) audible++;
     }
-    [out addObject:@{ @"mediaBlocked": @(SGMediaBlocked), @"playerRates": rates, @"audible": @(audible),
+    [out addObject:@{ @"mediaBlocked": @(SGMediaBlocked), @"soundBlocked": @(SGSoundBlocked), @"playerRates": rates, @"audible": @(audible),
                       @"renderers": @(SGAll(SGRenderers()).count) }];
     return out;
 }

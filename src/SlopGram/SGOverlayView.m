@@ -316,7 +316,15 @@ static UILabel *SGEyebrow(NSString *text) {
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
-    if (self.window && _mode == SGOverlayModeColdStart) [self startLink];
+    if (self.window && [self isColdStart]) [self startLink];
+}
+
+- (BOOL)isColdStart {
+    return _mode == SGOverlayModeColdStart || _mode == SGOverlayModeFeedColdStart;
+}
+
+- (SGCold)cold {
+    return _mode == SGOverlayModeFeedColdStart ? SGColdFeed : SGColdReels;
 }
 
 - (void)exitTapped {
@@ -356,7 +364,8 @@ static UILabel *SGEyebrow(NSString *text) {
 
     BOOL frozen = mode == SGOverlayModeFrozen;
     switch (mode) {
-        case SGOverlayModeColdStart:  [self buildColdStart]; break;
+        case SGOverlayModeColdStart:
+        case SGOverlayModeFeedColdStart: [self buildColdStart]; break;
         case SGOverlayModeRoulette:   [self buildRoulette]; break;
         case SGOverlayModeLocked:     [self buildLocked]; break;
         case SGOverlayModeFeedLocked: [self buildFeedLocked]; break;
@@ -382,7 +391,7 @@ static UILabel *SGEyebrow(NSString *text) {
         [old removeFromSuperview];
     }
 
-    if (mode == SGOverlayModeColdStart && self.window) [self startLink];
+    if ([self isColdStart] && self.window) [self startLink];
     [self tick];
 }
 
@@ -419,22 +428,29 @@ static UILabel *SGEyebrow(NSString *text) {
     SGEngine *engine = [SGEngine shared];
     NSInteger seconds = (NSInteger)llround(engine.coldStartDuration);
     NSInteger restarts = (seconds - 30) / 15;
+    BOOL feed = _mode == SGOverlayModeFeedColdStart;
 
-    _title = SGLabel(@"Reels are cold.", SGRounded(30, UIFontWeightBold), SGInk());
+    _title = SGLabel(feed ? @"The feed is cold." : @"Reels are cold.", SGRounded(feed ? 28 : 30, UIFontWeightBold), SGInk());
+    // The feed's screen sits under the stories tray, so its ring is smaller
+    CGFloat ring = feed ? 150 : 200;
     _ring = [SGRingView new];
     _ring.translatesAutoresizingMaskIntoConstraints = NO;
-    [_ring.widthAnchor constraintEqualToConstant:200].active = YES;
-    [_ring.heightAnchor constraintEqualToConstant:200].active = YES;
+    [_ring.widthAnchor constraintEqualToConstant:ring].active = YES;
+    [_ring.heightAnchor constraintEqualToConstant:ring].active = YES;
 
-    NSString *body = restarts <= 0
-        ? @"Every fresh start of Instagram costs 30 seconds before Reels."
-        : [NSString stringWithFormat:@"%ld restart%@ in the last hour, so this one costs %ld seconds.", (long)restarts, restarts == 1 ? @"" : @"s", (long)seconds];
+    NSString *body;
+    if (restarts > 0) {
+        body = [NSString stringWithFormat:@"%ld restart%@ in the last hour, so this one costs %ld seconds.", (long)restarts, restarts == 1 ? @"" : @"s", (long)seconds];
+    } else {
+        body = feed ? @"Every fresh start of Instagram costs 30 seconds before the feed." : @"Every fresh start of Instagram costs 30 seconds before Reels.";
+    }
     _body = SGLabel(body, [UIFont systemFontOfSize:16 weight:UIFontWeightRegular], SGMuted());
-    _footnote = SGLabel(@"Leave and the clock starts over.", [UIFont systemFontOfSize:13 weight:UIFontWeightRegular], SGFaint());
+    _footnote = SGLabel(feed ? @"Stories and messages work right away.\nLeave and the clock starts over." : @"Leave and the clock starts over.",
+                        [UIFont systemFontOfSize:13 weight:UIFontWeightRegular], SGFaint());
 
     UIStackView *stack = [self stackWith:@[SGEyebrow(@"Cold start"), _title, _ring, _body, _footnote]];
-    [stack setCustomSpacing:28 afterView:_title];
-    [stack setCustomSpacing:28 afterView:_ring];
+    [stack setCustomSpacing:feed ? 20 : 28 afterView:_title];
+    [stack setCustomSpacing:feed ? 20 : 28 afterView:_ring];
     [stack setCustomSpacing:8 afterView:_body];
 }
 
@@ -547,7 +563,8 @@ static UILabel *SGEyebrow(NSString *text) {
 
 - (void)tick {
     switch (_mode) {
-        case SGOverlayModeColdStart: [self tickColdStart]; break;
+        case SGOverlayModeColdStart:
+        case SGOverlayModeFeedColdStart: [self tickColdStart]; break;
         case SGOverlayModeRoulette:  [self tickRoulette]; break;
         default: break;
     }
@@ -556,7 +573,7 @@ static UILabel *SGEyebrow(NSString *text) {
 - (void)tickColdStart {
     SGEngine *engine = [SGEngine shared];
     NSTimeInterval duration = engine.coldStartDuration;
-    NSTimeInterval remaining = self.onScreen ? [engine coldStartRemaining] : duration;
+    NSTimeInterval remaining = self.onScreen ? [engine coldStartRemainingFor:[self cold]] : duration;
 
     NSString *text = [NSString stringWithFormat:@"%ld", (long)ceil(MAX(0, remaining))];
     if (![_ring.numberLabel.text isEqualToString:text]) {

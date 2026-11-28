@@ -6,7 +6,8 @@ typedef NS_ENUM(NSInteger, SGOverlayMode) {
     SGOverlayModeRoulette,    // the wheel
     SGOverlayModeLocked,      // reels locked until restart
     SGOverlayModeFrozen,      // reels "broke": frozen frame + small pill
-    SGOverlayModeFeedLocked   // feed locked, stories tray left reachable
+    SGOverlayModeFeedLocked,  // feed locked, stories tray left reachable
+    SGOverlayModeFeedColdStart // countdown ring over the feed, stories tray left reachable
 };
 
 @interface SGOverlayView : UIView

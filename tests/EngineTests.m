@@ -39,6 +39,35 @@ static void testColdStart(void) {
     clearColdStarts();
 }
 
+// The home feed has its own wait, as long as Reels', with its own clock
+static void testFeedColdStart(void) {
+    clearColdStarts();
+    SGEngine *e = [SGEngine shared];
+    [e resetForTesting];
+
+    NSTimeInterval feed = [e coldStartRemainingFor:SGColdFeed];
+    CHECK(feed > 29 && feed <= 30, "feed waits 30s too, got %.2f", feed);
+    CHECK(![e coldStartServedFor:SGColdFeed] && !e.coldStartServed, "neither wait served yet");
+    NSTimeInterval reels = [e coldStartRemainingFor:SGColdReels];
+    CHECK(reels > 29 && reels <= 30, "Reels keep their own full wait, got %.2f", reels);
+    CHECK(e.coldStartsInLastHour == 1, "two waits in one launch are one cold start, got %ld", (long)e.coldStartsInLastHour);
+
+    // Leaving the feed restarts only the feed's clock
+    [e coldStartAbandonedFor:SGColdFeed];
+    CHECK([e coldStartRemainingFor:SGColdFeed] > 29, "feed clock restarted");
+
+    // Serve the feed's wait on a fast clock: Reels stay cold
+    [e resetForTesting];
+    [[NSUserDefaults standardUserDefaults] setDouble:0.001 forKey:@"SGTimeScale"];
+    [e coldStartRemainingFor:SGColdFeed];
+    [NSThread sleepForTimeInterval:0.06];
+    CHECK([e coldStartRemainingFor:SGColdFeed] == 0 && [e coldStartServedFor:SGColdFeed], "feed wait served");
+    CHECK(!e.coldStartServed, "serving the feed's wait doesn't open Reels");
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"SGTimeScale"];
+    CHECK(e.coldStartDuration == 45, "a restart still escalates both waits, got %.0f", e.coldStartDuration);
+    clearColdStarts();
+}
+
 static void testStateMachine(void) {
     SGEngine *e = [SGEngine shared];
     [e resetForTesting];
@@ -129,6 +158,7 @@ int main(void) {
     @autoreleasepool {
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"SGForceNight"];
         testColdStart();
+        testFeedColdStart();
         for (int i = 0; i < 2000; i++) testStateMachine();
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"SGForceNight"];
         monteCarlo(NO);

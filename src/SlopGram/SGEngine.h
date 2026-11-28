@@ -30,6 +30,12 @@ typedef NS_ENUM(NSInteger, SGUnitResult) {
     SGUnitResultFreeze       // random freeze, now locked
 };
 
+// Reels and the home feed each make you sit through their own cold start
+typedef NS_ENUM(NSInteger, SGCold) {
+    SGColdReels,
+    SGColdFeed
+};
+
 extern NSNotificationName const SGEngineDidChangeNotification;
 
 @interface SGEngine : NSObject
@@ -41,12 +47,16 @@ extern NSNotificationName const SGEngineDidChangeNotification;
 @property (nonatomic, readonly) NSInteger wins;          // spins won this launch
 @property (nonatomic, readonly) NSInteger unitsLeft;     // left in the current free run
 @property (nonatomic, readonly) NSInteger unitsSeen;     // reels + feed screens this launch
-@property (nonatomic, readonly) BOOL coldStartServed;
+@property (nonatomic, readonly) BOOL coldStartServed;    // Reels' cold start
 
-// Cold start
+// Cold start. Both waits are as long as this launch's cold start; each clock only runs while
+// its own screen is looked at.
 - (NSTimeInterval)coldStartDuration;          // fixed for this launch once first asked
-- (NSTimeInterval)coldStartRemaining;         // starts the clock if it isn't running
-- (void)coldStartAbandoned;                   // left the screen: clock resets
+- (BOOL)coldStartServedFor:(SGCold)cold;
+- (NSTimeInterval)coldStartRemainingFor:(SGCold)cold;   // starts that clock if it isn't running
+- (void)coldStartAbandonedFor:(SGCold)cold;   // left the screen: that clock resets
+- (NSTimeInterval)coldStartRemaining;         // Reels
+- (void)coldStartAbandoned;                   // Reels
 - (NSInteger)coldStartsInLastHour;            // including this launch's, once begun
 
 // Scrolling
@@ -58,11 +68,18 @@ extern NSNotificationName const SGEngineDidChangeNotification;
 - (BOOL)spin;                                 // only valid in SpinPending
 - (double)survivalChanceOfCurrentStreak;      // product of the odds already beaten
 
+// Reels opened from chats: five a day get through no matter what (no cold start, no units,
+// not even a lock). Re-opening one already let through is free. Survives restarts.
+- (BOOL)admitChatReel:(NSString *)key;
+- (NSInteger)chatReelsLeftToday;
+
 // Wait the next cold start will cost if Instagram is restarted now
 - (NSTimeInterval)nextColdStartDuration;
 
 // Testing: deterministic randomness and faster clocks (never set in Instagram)
 + (double)timeScale;
 - (void)resetForTesting;
+- (void)lockForTesting:(SGLockReason)reason;
+- (void)setFreeRunForTesting:(NSInteger)units;   // also turns random freezes off
 
 @end
